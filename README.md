@@ -10,5 +10,8 @@ After cloning the repo run this to clone the threadX as submodule, the script al
 git submodule update --init threadx
 cd threadx
 git sparse-checkout init --cone
-git sparse-checkout set common ports/cortex_m33/gnu
+git sparse-checkout set common ports/cortex_m33/gnu utility
 ```
+
+## Running
+I have the *Raspberry Pi Pico* extension with bunch of other stuff, *Serial Monitor* for text output, I did get the cmake configured, let's see if it is portable. It should print on loop into the Serial Monitor on some port **GLHF**
