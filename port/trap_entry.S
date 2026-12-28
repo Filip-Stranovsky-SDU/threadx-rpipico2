@@ -1,14 +1,19 @@
-    .section .data
+.section .data
     .global __tx_free_memory_start
 __tx_free_memory_start:
 
-    .section .text.trap_entry
+    /* RAM: the SDK vector table is in RAM and reaches this with a `j` */
+    .section .time_critical.trap_entry, "ax"
     .align 4
     .global trap_entry
     .extern _tx_thread_context_save
     .extern _tx_thread_context_restore
     .extern trap_handler
 
+/* Replaces the SDK's weak exception handler. External IRQs get here through
+   the vector slot patched in _tx_initialize_low_level. */
+    .global isr_riscv_machine_exception
+isr_riscv_machine_exception:
 trap_entry:
     addi sp, sp, -128
     sw   ra, 112(sp)

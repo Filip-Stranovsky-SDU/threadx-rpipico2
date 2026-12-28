@@ -47,28 +47,6 @@
                 "monitor reset init",
                 "load \"${command:raspberry-pi-pico.launchTargetPath}\""
             ]
-        },
-        {
-            "name": "Pico Debug (RISCV Debug)",
-            //"preLaunchTask": "Run Project",
-            "cwd": "${userHome}/.pico-sdk/openocd/0.12.0+dev/scripts",
-            "executable": "${command:raspberry-pi-pico.launchTargetPath}",
-            "request": "launch",
-            "type": "cortex-debug",
-            "servertype": "openocd",
-            "serverpath": "${userHome}/.pico-sdk/openocd/0.12.0+dev/openocd.exe",
-            "gdbPath": "${command:raspberry-pi-pico.getGDBPath}",
-            "debuggerArgs": ["-ex", "set debug-file-directory /debug", "set remotetimeout 60"],
-            "configFiles": [
-                "interface/cmsis-dap.cfg",
-                "target/custom-rp2350-riscv.cfg"
-            ],
-            "openOCDPreConfigLaunchCommands": [],
-            "serverArgs": [
-                "-c", "adapter speed 5000"
-            ],
-            "runToEntryPoint": "main",
-            "showDevDebugOutput": "none"
         }
     ]
 }

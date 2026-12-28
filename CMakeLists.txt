@@ -45,53 +45,15 @@ set(THREADX_TOOLCHAIN "gnu" CACHE STRING "")
 add_subdirectory(threadx)
 
 
-add_executable(pico2_threadx_app
-    ${TX_PORT_FILE}
-    src/main.c
-)
-
-pico_enable_stdio_uart(pico2_threadx_app 1)
-pico_enable_stdio_usb(pico2_threadx_app 0)
-
-
-
-
-target_compile_definitions(threadx PRIVATE
-    SVC_Handler=isr_svcall
-    PendSV_Handler=isr_pendsv
-)
-target_compile_definitions(threadx PUBLIC TX_SINGLE_MODE_SECURE)
-
-# ---- M33-only settings ----
+# ---- ThreadX settings ----
 if(TX_CORE STREQUAL "m33")
     target_compile_definitions(threadx PRIVATE
         SVC_Handler=isr_svcall
         PendSV_Handler=isr_pendsv
     )
-    target_compile_definitions(threadx PUBLIC TX_SINGLE_MODE_SECURE)
-
-    target_link_options(pico2_threadx_app PRIVATE
-        -Wl,--section-start=.gnu.sgstubs=0x101F0000
-    )
+    target_compile_definitions(threadx PUBLIC TX_SINGLE_MODE_SECURE TX_CORE_M33=1)
+else()
+    target_compile_definitions(threadx PUBLIC TX_CORE_RISCV=1)
 endif()
 
-if(TX_CORE STREQUAL "riscv")
-    target_link_libraries(pico2_threadx_app PRIVATE
-        hardware_riscv_platform_timer
-    )
-
-endif()
-
-target_compile_definitions(threadx PUBLIC
-    $<$<STREQUAL:${TX_CORE},m33>:TX_CORE_M33=1>
-    $<$<STREQUAL:${TX_CORE},riscv>:TX_CORE_RISCV=1>
-)
-
-# 9. Link Pico SDK libraries and ThreadX together
-target_link_libraries(pico2_threadx_app PRIVATE
-    pico_stdlib
-    threadx
-)
-
-# 10. Generate UF2, MAP, and bin outputs
-pico_add_extra_outputs(pico2_threadx_app)
+add_subdirectory(src)
