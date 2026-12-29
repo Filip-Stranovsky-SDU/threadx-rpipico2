@@ -41,24 +41,30 @@ SVC_Handler:
    Again, this is very processor/tool specific so changes are likely needed for non Cortex-M/IAR
    environments.  */
 
-extern unsigned int tm_irq;      /* spare IRQ, claimed in main.c */
-
-static inline void tm_cause_interrupt(void)
-{
-    irq_set_pending(tm_irq);
-
-#if defined(__riscv)
-    /* Hazard3: taken as soon as the force bit is written and MIE is set. */
-    __asm volatile ("" ::: "memory");
-#elif defined(__ARM_ARCH)
-    /* Cortex-M33: make the ISR run before the next instruction. */
-    __asm volatile ("dsb 0xF" ::: "memory");
-    __asm volatile ("isb 0xF" ::: "memory");
+/* TM_CAUSE_INTERRUPT raises a real, synchronous hardware interrupt on a spare IRQ
+   (claimed at runtime in main.c). The ThreadX build used "svc #0", but the FreeRTOS
+   ports use SVC (Arm) / ecall (RISC-V) themselves, so a software-pended external
+   IRQ is used instead. Its handler saves the full interrupted context. */
+#if defined(__arm__)
+/* Cortex-M33: write the IRQ number to NVIC STIR; DSB+ISB ensure the exception is
+   taken before the next instruction. Any resulting switch happens via PendSV. */
+extern volatile uint32_t tm_software_irq_number;
+#define TM_CAUSE_INTERRUPT                                                    \
+    do {                                                                      \
+        *(volatile uint32_t *) 0xE000EF00u = tm_software_irq_number;          \
+        __asm__ volatile ("dsb 0xF\n\tisb 0xF" ::: "memory");                 \
+    } while (0);
+#elif defined(__riscv)
+/* Hazard3: force the IRQ pending through the MEIFA CSR (0xbe2), exactly as the SDK's
+   irq_set_pending() does; the value encodes window index and bit. The interrupt is
+   taken at the next instruction boundary. Any resulting switch is done by the
+   FreeRTOS RISC-V interrupt handler on exit. */
+extern volatile uint32_t tm_software_irq_meifa_value;
+#define TM_CAUSE_INTERRUPT                                                    \
+    do {                                                                      \
+        __asm__ volatile ("csrs 0xbe2, %0" :: "r" (tm_software_irq_meifa_value) : "memory"); \
+    } while (0);
 #else
-#error "tm_cause_interrupt: unsupported architecture"
+#error "Unsupported architecture"
 #endif
-}
-
-#define TM_CAUSE_INTERRUPT    tm_cause_interrupt();
-
 #endif
