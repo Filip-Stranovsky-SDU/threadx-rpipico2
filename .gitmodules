@@ -1,3 +1,6 @@
 [submodule "threadx"]
 	path = threadx
 	url = https://github.com/eclipse-threadx/threadx.git
+[submodule "freertos/FreeRTOS-Kernel"]
+	path = freertos/FreeRTOS-Kernel
+	url = https://github.com/raspberrypi/FreeRTOS-Kernel.git

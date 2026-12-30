@@ -1,0 +1,24 @@
+diff --git a/portable/ThirdParty/GCC/RP2350_RISC-V/portASM.S b/portable/ThirdParty/GCC/RP2350_RISC-V/portASM.S
+index 6746cfb..6282dae 100644
+--- a/portable/ThirdParty/GCC/RP2350_RISC-V/portASM.S
++++ b/portable/ThirdParty/GCC/RP2350_RISC-V/portASM.S
+@@ -385,8 +385,18 @@ freertos_risc_v_mtimer_interrupt_handler:
+     // we are also allowed to trash s1 by the caller
+     mv s1, a0
+     call xTaskIncrementTick
+-    mv a0, s1
++    // LOCAL PATCH (Thread-Metric benchmark): the original code did "mv a0, s1" here and
++    // then tested a0 after callTaskExitCriticalFromISR (a void function), so the result
++    // of xTaskIncrementTick was lost and, on a single core, a task unblocked by the tick
++    // was never switched in. Keep the result in s1 (which the caller lets us trash) and
++    // pass the saved interrupt status from the stack instead.
++    addi sp, sp, -16
++    sw   s1, 0(sp)          // saved interrupt status from callTaskEnterCriticalFromISR
++    mv   s1, a0             // s1 = xTaskIncrementTick() result
++    lw   a0, 0(sp)
++    addi sp, sp, 16
+     call callTaskExitCriticalFromISR
++    mv   a0, s1
+     beqz a0, exit_without_context_switch    /* Don't switch context if incrementing tick didn't unblock a task. */
+ 
+ #if configNUMBER_OF_CORES != 1

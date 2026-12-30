@@ -1,0 +1,7 @@
+build*/
+tools/picotool
+original-flash.bin
+results.log
+summary.csv
+picotool.log
+__pycache__/
