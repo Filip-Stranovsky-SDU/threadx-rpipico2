@@ -42,7 +42,7 @@ if(NOT FREERTOS_KERNEL_PATH AND DEFINED ENV{FREERTOS_KERNEL_PATH})
 endif()
 if(NOT FREERTOS_KERNEL_PATH)
     # Pin FREERTOS_TAG to a full commit hash before recording results
-    set(FREERTOS_TAG main CACHE STRING "FreeRTOS kernel commit or tag")
+    set(FREERTOS_TAG 4f7299d6ea746b27a9dd19e87af568e34bd65b15 CACHE STRING "FreeRTOS kernel commit or tag")
     include(FetchContent)
     FetchContent_Declare(freertos_kernel
         GIT_REPOSITORY https://github.com/raspberrypi/FreeRTOS-Kernel.git
@@ -51,6 +51,27 @@ if(NOT FREERTOS_KERNEL_PATH)
     )
     FetchContent_MakeAvailable(freertos_kernel)
     set(FREERTOS_KERNEL_PATH ${freertos_kernel_SOURCE_DIR})
+    set(freertos_downloaded TRUE)
+endif()
+
+# Hazard3 tick handler fix (Community-Supported-Ports PR #39, not yet merged)
+if(RTOS_CORE STREQUAL "riscv")
+    find_package(Git REQUIRED)
+    set(patch ${CMAKE_SOURCE_DIR}/patches/rp2350-riscv-tick.patch)
+    set(git ${GIT_EXECUTABLE} -C ${FREERTOS_KERNEL_PATH} apply --ignore-whitespace
+        --directory=portable/ThirdParty)
+    # Succeeds only if the patch is already applied
+    execute_process(COMMAND ${git} --reverse --check ${patch}
+        RESULT_VARIABLE not_applied OUTPUT_QUIET ERROR_QUIET)
+    if(not_applied)
+        if(NOT freertos_downloaded)
+            message(FATAL_ERROR "Apply ${patch} to ${FREERTOS_KERNEL_PATH} first")
+        endif()
+        execute_process(COMMAND ${git} ${patch} RESULT_VARIABLE failed)
+        if(failed)
+            message(FATAL_ERROR "Could not apply ${patch}; is the fix already upstream?")
+        endif()
+    endif()
 endif()
 
 # The RP2350 ports live in one of two places, depending on the kernel checkout

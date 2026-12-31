@@ -1,7 +1,7 @@
 set(TM_DIR ${CMAKE_SOURCE_DIR}/threadx/utility/benchmarks/thread_metric
     CACHE PATH "Thread-Metric sources (use the same ones as the ThreadX build)")
 set(TM_TEST_DURATION 30 CACHE STRING "Seconds per reporting period")
-option(TM_DEBUG "Enable debug tick hook" ON)
+option(TM_DEBUG "Enable debug tick hook" OFF)
 
 # Names must match main.c: tm_<name>_main, upstream file tm_<name>_test.c
 set(TM_TESTS

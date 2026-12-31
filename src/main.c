@@ -79,13 +79,8 @@ static void supervisor_task(void *arg)
 {
     (void)arg;
     
-for (unsigned s = 1; s <= TM_CYCLES * TM_TEST_DURATION + 1; s++) {
-    vTaskDelay(configTICK_RATE_HZ);
-    TM_DEBUG_STAGE(0x500 + s);
-    printf("alive %u\n", s);
-    stdio_flush();
-    TM_DEBUG_STAGE(0x600 + s);
-}
+    vTaskDelay(TM_CYCLES * (TM_TEST_DURATION + 1) * configTICK_RATE_HZ);
+
     watchdog_hw->scratch[0] = STATE_MAGIC | (test_index + 1);
     stdio_flush();
     watchdog_reboot(0, 0, 0);
@@ -153,7 +148,6 @@ int main(void)
 
     TM_DEBUG_STAGE(2);
     tm_debug_arm();
-        puts("XD: starting scheduler");
 
     vTaskStartScheduler();
 
