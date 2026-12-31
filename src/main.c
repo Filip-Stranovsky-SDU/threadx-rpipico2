@@ -1,300 +1,162 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdarg.h>
+/* Thread-Metric FreeRTOS runner: one test per boot, watchdog reboot between tests. */
 #include <stdint.h>
-#include <stdbool.h>
+#include <stdio.h>
 #include "pico/stdlib.h"
-#if LIB_PICO_STDIO_USB
-#include "pico/stdio_usb.h"
+#include "hardware/clocks.h"
+#include "hardware/irq.h"
+#include "hardware/watchdog.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "tm_api.h"
+#include "tm_debug.h"
+
+#ifndef TM_CYCLES
+#define TM_CYCLES 1     /* reporting periods per test */
 #endif
-#include "tx_api.h"
+#ifndef FREERTOS_KERNEL_COMMIT
+#define FREERTOS_KERNEL_COMMIT "unknown"
+#endif
 
-/* ------------------------------------------------------------------ */
-/* Configuration                                                       */
-/* ------------------------------------------------------------------ */
-#define POOL_SIZE        (48 * 1024)   /* ThreadX byte pool, taken from malloc once   */
-#define QUEUE_DEPTH      8             /* messages the queue can hold                 */
-#define MSG_BLOCKS       12            /* blocks in the message block pool            */
-#define BURST_SIZE       14            /* > QUEUE_DEPTH on purpose, to force drops    */
-#define STATS_PERIOD_MS  2000
+_Static_assert(configTICK_RATE_HZ == 100, "tick rate must match the ThreadX build");
 
-#define MS_TO_TICKS(ms)  (((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000U ? \
-                          ((ms) * TX_TIMER_TICKS_PER_SECOND) / 1000U : 1U)
+/* Read by TM_CAUSE_INTERRUPT in tm_porting_layer.h. */
+volatile uint32_t tm_software_irq_number;
+volatile uint32_t tm_software_irq_meifa_value;
+extern volatile BaseType_t tm_isr_yield_required;
 
-#define FLAG_STATS       0x01u         /* set by the software timer */
+void tm_basic_processing_main(void);
+void tm_cooperative_scheduling_main(void);
+void tm_preemptive_scheduling_main(void);
+void tm_interrupt_processing_main(void);
+void tm_interrupt_preemption_processing_main(void);
+void tm_message_processing_main(void);
+void tm_synchronization_processing_main(void);
+void tm_memory_allocation_main(void);
+void tm_interrupt_handler(void);
+void tm_interrupt_preemption_handler(void);
 
-/* Queue messages carry a pointer, so a pointer must fit in one ULONG (true on Cortex-M33) */
-_Static_assert(sizeof(void *) == sizeof(ULONG), "pointer does not fit in a ULONG");
+static void interrupt_isr(void)
+{
+    tm_isr_yield_required = pdFALSE;
+    tm_interrupt_handler();
+    portYIELD_FROM_ISR(tm_isr_yield_required);
+}
 
-/* ------------------------------------------------------------------ */
-/* Types and globals                                                   */
-/* ------------------------------------------------------------------ */
+static void interrupt_preemption_isr(void)
+{
+    tm_isr_yield_required = pdFALSE;
+    tm_interrupt_preemption_handler();
+    portYIELD_FROM_ISR(tm_isr_yield_required);
+}
+
 typedef struct {
-    ULONG seq;
-    ULONG created_tick;
-    ULONG payload[4];
-} msg_t;
+    const char *name;
+    void (*start)(void);
+    irq_handler_t isr;          /* NULL if the test raises no interrupt */
+} tm_test_t;
 
-typedef struct {                       /* each field is written by one thread only */
-    volatile ULONG sent;
-    volatile ULONG dropped_pool;
-    volatile ULONG dropped_queue;
-    volatile ULONG processed;
-    volatile ULONG max_latency_ticks;
-} stats_t;
+static const tm_test_t tests[] = {
+    { "basic processing",        tm_basic_processing_main,           NULL },
+    { "cooperative scheduling",  tm_cooperative_scheduling_main,     NULL },
+    { "preemptive scheduling",   tm_preemptive_scheduling_main,      NULL },
+    { "interrupt processing",    tm_interrupt_processing_main,       interrupt_isr },
+    { "interrupt preemption",    tm_interrupt_preemption_processing_main, interrupt_preemption_isr },
+    { "message processing",      tm_message_processing_main,         NULL },
+    { "synchronization",         tm_synchronization_processing_main, NULL },
+    { "memory allocation",       tm_memory_allocation_main,          NULL },
+};
+#define TEST_COUNT (sizeof tests / sizeof tests[0])
 
-static stats_t stats;
+/* Watchdog scratch 0..3 survive a watchdog reboot and are zero after power-on. */
+#define STATE_MAGIC 0x544D0000u
 
-static TX_BYTE_POOL   main_pool;
-static TX_BLOCK_POOL  msg_pool;
-static TX_QUEUE       msg_queue;
-static TX_MUTEX       print_mutex;
-static TX_SEMAPHORE   activity_sem;
-static TX_EVENT_FLAGS_GROUP events;
-static TX_TIMER      *stats_timer;     /* allocated from the byte pool */
+static uint32_t test_index;
+static StaticTask_t supervisor_tcb;
+static StackType_t supervisor_stack[512];
 
-/* ------------------------------------------------------------------ */
-/* Helpers                                                             */
-/* ------------------------------------------------------------------ */
-
-#define CHECK(call) do { UINT _s = (call); if (_s != TX_SUCCESS) { \
-    printf("ThreadX error 0x%02X at %s:%d\n", _s, __FILE__, __LINE__); panic(#call); } } while (0)
-
-/* printf that doesn't interleave between threads */
-static void tprintf(const char *fmt, ...)
+/* One below the timer task, like ThreadX priority 1: ends the test. */
+static void supervisor_task(void *arg)
 {
-    va_list ap;
-    tx_mutex_get(&print_mutex, TX_WAIT_FOREVER);
-    va_start(ap, fmt);
-    vprintf(fmt, ap);
-    va_end(ap);
-    tx_mutex_put(&print_mutex);
+    (void)arg;
+    
+for (unsigned s = 1; s <= TM_CYCLES * TM_TEST_DURATION + 1; s++) {
+    vTaskDelay(configTICK_RATE_HZ);
+    TM_DEBUG_STAGE(0x500 + s);
+    printf("alive %u\n", s);
+    stdio_flush();
+    TM_DEBUG_STAGE(0x600 + s);
+}
+    watchdog_hw->scratch[0] = STATE_MAGIC | (test_index + 1);
+    stdio_flush();
+    watchdog_reboot(0, 0, 0);
+    for (;;) tight_loop_contents();
 }
 
-static void wait_for_console(void)
+static void setup_software_irq(irq_handler_t isr)
 {
-    #if LIB_PICO_STDIO_USB
-    while (!stdio_usb_connected()) {
-        tx_thread_sleep(MS_TO_TICKS(50));
-    }
-    #endif
+    uint32_t irq = (uint32_t) user_irq_claim_unused(true);
+
+    tm_software_irq_number = irq;
+    /* Hazard3 MEIFA: window index in bits 4:0, bit within window in 31:16. */
+    tm_software_irq_meifa_value = (irq / 16u) | ((1u << (irq % 16u)) << 16);
+
+    irq_set_exclusive_handler(irq, isr);
+    irq_set_enabled(irq, true);
 }
 
-/* Allocate from the ThreadX byte pool, or panic */
-static void *pool_alloc(ULONG size)
-{
-    VOID *p = NULL;
-    CHECK(tx_byte_allocate(&main_pool, &p, size, TX_NO_WAIT));
-    return p;
-}
-
-/* Create a thread with its control block AND stack taken from the byte pool */
-static TX_THREAD *spawn(const char *name, VOID (*entry)(ULONG), ULONG input,
-                        ULONG stack_size, UINT prio)
-{
-    TX_THREAD *t = pool_alloc(sizeof(TX_THREAD));
-    VOID *stack  = pool_alloc(stack_size);
-    CHECK(tx_thread_create(t, (CHAR *)name, entry, input, stack, stack_size,
-                           prio, prio, TX_NO_TIME_SLICE, TX_AUTO_START));
-    return t;
-}
-
-/* ------------------------------------------------------------------ */
-/* Software timer callback (runs in the ThreadX timer thread)          */
-/* ------------------------------------------------------------------ */
-static void stats_timer_cb(ULONG unused)
-{
-    (void)unused;
-    tx_event_flags_set(&events, FLAG_STATS, TX_OR);
-}
-
-/* ------------------------------------------------------------------ */
-/* Threads                                                             */
-/* ------------------------------------------------------------------ */
-static bool send_one(ULONG seq)
-{
-    msg_t *m = NULL;
-
-    if (tx_block_allocate(&msg_pool, (VOID **)&m, TX_NO_WAIT) != TX_SUCCESS) {
-        stats.dropped_pool++;
-        return false;
-    }
-
-    m->seq = seq;
-    m->created_tick = tx_time_get();
-    for (int i = 0; i < 4; i++) {
-        m->payload[i] = seq * 31u + (ULONG)i;
-    }
-
-    ULONG ptr = (ULONG)(uintptr_t)m;
-    if (tx_queue_send(&msg_queue, &ptr, TX_NO_WAIT) != TX_SUCCESS) {
-        tx_block_release(m);
-        stats.dropped_queue++;
-        return false;
-    }
-
-    stats.sent++;
-    return true;
-}
-
-/* Sends one message every 100 ms, plus a burst every 50th iteration */
-static void producer_entry(ULONG input)
-{
-    (void)input;
-    wait_for_console();
-    tprintf("[producer] started\n");
-
-    ULONG seq = 0;
-    for (ULONG iter = 1; ; iter++) {
-        if (iter % 50 == 0) {
-            tprintf("[producer] burst of %d messages\n", BURST_SIZE);
-            for (int i = 0; i < BURST_SIZE; i++) {
-                send_one(seq++);
-            }
-        } else {
-            send_one(seq++);
-        }
-        tx_thread_sleep(MS_TO_TICKS(100));
-    }
-}
-
-/* Slower than the producer, so the queue fills during bursts */
-static void consumer_entry(ULONG id)
-{
-    wait_for_console();
-    tprintf("[consumer %lu] started\n", (unsigned long)id);
-
-    for (;;) {
-        ULONG ptr;
-        CHECK(tx_queue_receive(&msg_queue, &ptr, TX_WAIT_FOREVER));
-        msg_t *m = (msg_t *)(uintptr_t)ptr;
-
-        ULONG latency = tx_time_get() - m->created_tick;
-        if (latency > stats.max_latency_ticks) {
-            stats.max_latency_ticks = latency;      /* approximate with 2 consumers */
-        }
-
-        ULONG sum = 0;
-        for (int i = 0; i < 4; i++) {
-            sum += m->payload[i];
-        }
-
-        tx_thread_sleep(MS_TO_TICKS(150));          /* pretend to do work */
-
-        if (m->seq % 10 == 0) {
-            tprintf("[consumer %lu] seq=%lu sum=%lu latency=%lu ticks\n",
-                    (unsigned long)id, (unsigned long)m->seq,
-                    (unsigned long)sum, (unsigned long)latency);
-        }
-
-        CHECK(tx_block_release(m));
-        stats.processed++;
-        tx_semaphore_put(&activity_sem);            /* tell the LED thread */
-    }
-}
-
-/* Toggles the LED once per processed message (counting semaphore) */
-#define PICO_DEFAULT_LED_PIN 7
-static void led_entry(ULONG input)
-{
-    (void)input;
-#ifdef PICO_DEFAULT_LED_PIN
-    gpio_init(PICO_DEFAULT_LED_PIN);
-    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-    bool on = false;
-#endif
-    for (;;) {
-        CHECK(tx_semaphore_get(&activity_sem, TX_WAIT_FOREVER));
-#ifdef PICO_DEFAULT_LED_PIN
-        on = !on;
-        gpio_put(PICO_DEFAULT_LED_PIN, on);
-#endif
-    }
-}
-
-/* Wakes on the timer's event flag and prints kernel object state */
-static void monitor_entry(ULONG input)
-{
-    (void)input;
-    wait_for_console();
-
-    for (;;) {
-        ULONG actual;
-        CHECK(tx_event_flags_get(&events, FLAG_STATS, TX_OR_CLEAR, &actual, TX_WAIT_FOREVER));
-
-        ULONG pool_free = 0, pool_frags = 0;
-        ULONG blocks_free = 0, blocks_total = 0;
-        ULONG queued = 0, queue_free = 0;
-
-        tx_byte_pool_info_get(&main_pool, NULL, &pool_free, &pool_frags, NULL, NULL, NULL);
-        tx_block_pool_info_get(&msg_pool, NULL, &blocks_free, &blocks_total, NULL, NULL, NULL);
-        tx_queue_info_get(&msg_queue, NULL, &queued, &queue_free, NULL, NULL, NULL);
-
-        tprintf("\n[monitor] t=%lu ticks\n"
-                "  sent=%lu processed=%lu dropped(pool)=%lu dropped(queue)=%lu\n"
-                "  queue: %lu queued / %lu free | blocks: %lu free of %lu\n"
-                "  byte pool: %lu bytes free, %lu fragments | max latency %lu ticks\n\n",
-                (unsigned long)tx_time_get(),
-                (unsigned long)stats.sent, (unsigned long)stats.processed,
-                (unsigned long)stats.dropped_pool, (unsigned long)stats.dropped_queue,
-                (unsigned long)queued, (unsigned long)queue_free,
-                (unsigned long)blocks_free, (unsigned long)blocks_total,
-                (unsigned long)pool_free, (unsigned long)pool_frags,
-                (unsigned long)stats.max_latency_ticks);
-    }
-}
-
-
-/* ------------------------------------------------------------------ */
-/* Entry points                                                        */
-/* ------------------------------------------------------------------ */
 int main(void)
 {
-       gpio_init(7);
-   gpio_set_dir(7, GPIO_OUT);
-   gpio_put(7, 1);
-    stdio_init_all();       /* needs pico_enable_stdio_usb(<target> 1) in CMake */
-    tx_kernel_enter();      /* never returns */
-    return 0;
-}
+    stdio_init_all();
+    sleep_ms(500);
 
-void tx_application_define(void *first_unused_memory)
-{
-    (void)first_unused_memory;   /* deliberately unused, so it can't overlap the malloc heap */
+    uint32_t state = watchdog_hw->scratch[0];
+    test_index = ((state & 0xFFFF0000u) == STATE_MAGIC) ? (state & 0xFFFFu) : 0;
 
-    /* One big block from the C heap becomes ThreadX's byte pool.
-       Runs before the scheduler starts, so malloc can't race with a thread. */
-    void *mem = malloc(POOL_SIZE);
-    if (mem == NULL) {
-        for (;;) { tight_loop_contents(); }   /* heap smaller than POOL_SIZE */
+    if (test_index >= TEST_COUNT) {
+        watchdog_hw->scratch[0] = 0;    /* next manual reset starts over */
+        printf("=== all Thread-Metric tests done ===\n");
+        for (;;) __asm volatile ("wfi");
     }
-    CHECK(tx_byte_pool_create(&main_pool, "main pool", mem, POOL_SIZE));
 
-    /* Synchronization objects */
-    CHECK(tx_mutex_create(&print_mutex, "print", TX_INHERIT));
-    CHECK(tx_semaphore_create(&activity_sem, "activity", 0));
-    CHECK(tx_event_flags_create(&events, "events"));
+    tm_debug_report();
 
-    /* Queue storage from the byte pool; messages are one ULONG (a pointer) each */
-    ULONG queue_bytes = QUEUE_DEPTH * sizeof(ULONG);
-    CHECK(tx_queue_create(&msg_queue, "msg queue", TX_1_ULONG,
-                          pool_alloc(queue_bytes), queue_bytes));
+#if defined(__riscv)
+    const char *arch = "Hazard3 (RISC-V)";
+#else
+    const char *arch = "Cortex-M33";
+#endif
+    const tm_test_t *t = &tests[test_index];
+    if (test_index == 0) {
+        printf("clk_sys=%lu ticks_per_second=%u duration=%u\n",
+            (unsigned long)clock_get_hz(clk_sys),
+            (unsigned)configTICK_RATE_HZ, (unsigned)TM_TEST_DURATION);
+        printf("FreeRTOS %s commit: %s\nCompiler: %s\nCore: %s Optimization: %s\n",
+            tskKERNEL_VERSION_NUMBER, FREERTOS_KERNEL_COMMIT, __VERSION__, arch,
+            TM_OPT_LEVEL_STRING);
+    }
 
-    /* Block pool storage: each block has a hidden pointer of overhead */
-    ULONG pool_bytes = MSG_BLOCKS * (sizeof(msg_t) + sizeof(void *));
-    CHECK(tx_block_pool_create(&msg_pool, "msg blocks", sizeof(msg_t),
-                               pool_alloc(pool_bytes), pool_bytes));
+    printf("\n=== [%lu/%u] %s ===\n", (unsigned long)(test_index + 1),
+           (unsigned)TEST_COUNT, t->name);
 
-    /* Periodic software timer, control block from the byte pool */
-    stats_timer = pool_alloc(sizeof(TX_TIMER));
-    CHECK(tx_timer_create(stats_timer, "stats timer", stats_timer_cb, 0,
-                          MS_TO_TICKS(STATS_PERIOD_MS), MS_TO_TICKS(STATS_PERIOD_MS),
-                          TX_AUTO_ACTIVATE));
+    stdio_flush();
 
-    /* Threads: lower number = higher priority */
-    spawn("producer",   producer_entry, 0, 3072, 4);
-    spawn("consumer 1", consumer_entry, 1, 3072, 5);
-    spawn("consumer 2", consumer_entry, 2, 3072, 5);
-    spawn("led",        led_entry,      0, 1024, 6);
-    spawn("monitor",    monitor_entry,  0, 3072, 8);
+    if (t->isr) {
+        setup_software_irq(t->isr);
+    }
+
+    TM_DEBUG_STAGE(1);
+    t->start();     /* creates the test's tasks and objects */
+
+    xTaskCreateStatic(supervisor_task, "supervisor",
+                      sizeof supervisor_stack / sizeof supervisor_stack[0], NULL,
+                      configMAX_PRIORITIES - 2, supervisor_stack, &supervisor_tcb);
+
+    TM_DEBUG_STAGE(2);
+    tm_debug_arm();
+        puts("XD: starting scheduler");
+
+    vTaskStartScheduler();
+
+    TM_DEBUG_STAGE(0xEE);
+    for (;;) { }
 }

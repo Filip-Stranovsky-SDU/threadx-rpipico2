@@ -12,86 +12,59 @@ if (EXISTS ${picoVscode})
     include(${picoVscode})
 endif()
 # ====================================================================================
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.18)
 
-set(TX_CORE "riscv")
+set(RTOS_CORE "riscv")   # "m33" or "riscv"
 
-if(TX_CORE STREQUAL "m33")
+if(RTOS_CORE STREQUAL "m33")
     set(PICO_PLATFORM "rp2350" CACHE STRING "Platform type" FORCE)
-    set(THREADX_ARCH  "cortex_m33" CACHE STRING "" FORCE)
-    set(TX_PORT_FILE  port/pico_threadx_port_m33.c)
-elseif(TX_CORE STREQUAL "riscv")
+    set(FREERTOS_PORT RP2350_ARM_NTZ)
+elseif(RTOS_CORE STREQUAL "riscv")
     set(PICO_PLATFORM "rp2350-riscv" CACHE STRING "Platform type" FORCE)
-    set(THREADX_ARCH  "risc-v32" CACHE STRING "" FORCE)
-    set(TX_PORT_FILE  
-        port/pico_threadx_port_riscv.c
-        port/trap_entry.S
-    )
-    
+    set(FREERTOS_PORT RP2350_RISC-V)
 else()
-    message(FATAL_ERROR "TX_CORE must be 'm33' or 'riscv', got '${TX_CORE}'")
+    message(FATAL_ERROR "RTOS_CORE must be 'm33' or 'riscv', got '${RTOS_CORE}'")
 endif()
 
 set(PICO_BOARD pico2_w CACHE STRING "Board type")
 
 include(pico_sdk_import.cmake)
 
-project(pico2_threadx_app C CXX ASM)
-
+project(pico2_freertos_app C CXX ASM)
 
 pico_sdk_init()
 
-set(THREADX_TOOLCHAIN "gnu" CACHE STRING "")
-add_subdirectory(threadx)
-
-
-add_executable(pico2_threadx_app
-    ${TX_PORT_FILE}
-    src/main.c
-)
-
-pico_enable_stdio_uart(pico2_threadx_app 1)
-pico_enable_stdio_usb(pico2_threadx_app 0)
-
-
-
-
-target_compile_definitions(threadx PRIVATE
-    SVC_Handler=isr_svcall
-    PendSV_Handler=isr_pendsv
-)
-target_compile_definitions(threadx PUBLIC TX_SINGLE_MODE_SECURE)
-
-# ---- M33-only settings ----
-if(TX_CORE STREQUAL "m33")
-    target_compile_definitions(threadx PRIVATE
-        SVC_Handler=isr_svcall
-        PendSV_Handler=isr_pendsv
+# ---- FreeRTOS kernel ----
+# Use -DFREERTOS_KERNEL_PATH=... (or the environment variable) for a local copy.
+# Otherwise the kernel is downloaded into build/_deps.
+if(NOT FREERTOS_KERNEL_PATH AND DEFINED ENV{FREERTOS_KERNEL_PATH})
+    set(FREERTOS_KERNEL_PATH $ENV{FREERTOS_KERNEL_PATH})
+endif()
+if(NOT FREERTOS_KERNEL_PATH)
+    # Pin FREERTOS_TAG to a full commit hash before recording results
+    set(FREERTOS_TAG main CACHE STRING "FreeRTOS kernel commit or tag")
+    include(FetchContent)
+    FetchContent_Declare(freertos_kernel
+        GIT_REPOSITORY https://github.com/raspberrypi/FreeRTOS-Kernel.git
+        GIT_TAG        ${FREERTOS_TAG}
+        SOURCE_SUBDIR  none   # download only; the port is included below
     )
-    target_compile_definitions(threadx PUBLIC TX_SINGLE_MODE_SECURE)
-
-    target_link_options(pico2_threadx_app PRIVATE
-        -Wl,--section-start=.gnu.sgstubs=0x101F0000
-    )
+    FetchContent_MakeAvailable(freertos_kernel)
+    set(FREERTOS_KERNEL_PATH ${freertos_kernel_SOURCE_DIR})
 endif()
 
-if(TX_CORE STREQUAL "riscv")
-    target_link_libraries(pico2_threadx_app PRIVATE
-        hardware_riscv_platform_timer
-    )
-
+# The RP2350 ports live in one of two places, depending on the kernel checkout
+set(port_found FALSE)
+foreach(base portable/ThirdParty/GCC portable/ThirdParty/Community-Supported-Ports/GCC)
+    set(import ${FREERTOS_KERNEL_PATH}/${base}/${FREERTOS_PORT}/FreeRTOS_Kernel_import.cmake)
+    if(EXISTS ${import})
+        include(${import})
+        set(port_found TRUE)
+        break()
+    endif()
+endforeach()
+if(NOT port_found)
+    message(FATAL_ERROR "${FREERTOS_PORT} port not found. Run: git submodule update --init (inside FreeRTOS-Kernel)")
 endif()
 
-target_compile_definitions(threadx PUBLIC
-    $<$<STREQUAL:${TX_CORE},m33>:TX_CORE_M33=1>
-    $<$<STREQUAL:${TX_CORE},riscv>:TX_CORE_RISCV=1>
-)
-
-# 9. Link Pico SDK libraries and ThreadX together
-target_link_libraries(pico2_threadx_app PRIVATE
-    pico_stdlib
-    threadx
-)
-
-# 10. Generate UF2, MAP, and bin outputs
-pico_add_extra_outputs(pico2_threadx_app)
+add_subdirectory(src)
