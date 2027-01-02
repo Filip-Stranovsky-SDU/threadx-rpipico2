@@ -7,3 +7,4 @@ results.log
 summary.csv
 picotool.log
 __pycache__/
+*results*/

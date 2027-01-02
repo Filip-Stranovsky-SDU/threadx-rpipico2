@@ -2,6 +2,9 @@ set(TM_DIR ${CMAKE_SOURCE_DIR}/threadx/utility/benchmarks/thread_metric
     CACHE PATH "Thread-Metric sources (use the same ones as the ThreadX build)")
 set(TM_TEST_DURATION 30 CACHE STRING "Seconds per reporting period")
 option(TM_DEBUG "Enable debug tick hook" OFF)
+set(TM_OPT_LEVEL O2 CACHE STRING "Optimization level: O0 O2 O3 Os Og")
+set(TM_TEST_OPT_LEVEL O0 CACHE STRING "Level for everything except the kernel")
+
 
 # Names must match main.c: tm_<name>_main, upstream file tm_<name>_test.c
 set(TM_TESTS
@@ -40,18 +43,28 @@ add_executable(pico2_freertos_app
     tm_debug.c
     ${TM_SOURCES}
 )
+# Tests never get optimized away
+target_compile_options(pico2_freertos_app PRIVATE -${TM_TEST_OPT_LEVEL})
 
+# Only kernel gets optimization flags
+file(TO_CMAKE_PATH "${FREERTOS_KERNEL_PATH}" KERNEL_DIR)
+file(GLOB_RECURSE KERNEL_SOURCES ${KERNEL_DIR}/*.c ${KERNEL_DIR}/*.S)
+
+set_property(SOURCE ${KERNEL_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -${TM_OPT_LEVEL})
 # src/ holds FreeRTOSConfig.h and the porting headers
 target_include_directories(pico2_freertos_app PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
     ${TM_DIR}
 )
 
+set_property(SOURCE ${CMAKE_CURRENT_LIST_DIR}/tm_porting_layer_freertos.c
+    APPEND PROPERTY COMPILE_OPTIONS -${TM_OPT_LEVEL})
+    
 target_compile_definitions(pico2_freertos_app PRIVATE
     TM_TEST_DURATION=${TM_TEST_DURATION}
     TM_PICO_INTEROP=0
     FREERTOS_KERNEL_COMMIT="${FREERTOS_COMMIT}"
-    TM_OPT_LEVEL_STRING="${CMAKE_BUILD_TYPE}"
+    TM_OPT_LEVEL_STRING="${TM_OPT_LEVEL}"
 )
 if(TM_DEBUG)
     target_compile_definitions(pico2_freertos_app PRIVATE TM_DEBUG=1)
