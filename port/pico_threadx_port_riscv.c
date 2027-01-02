@@ -84,20 +84,6 @@ static void tick_isr(void) {
     _tx_timer_interrupt();
 }
 
-/* mtvec must keep pointing at the SDK's vector table, because hardware_irq
-   finds its handler table through it. So redirect only the external IRQ slot
-   (cause 11), where the SDK has its dispatcher inline, with `j trap_entry`. */
-static void hook_external_irq(void)
-{
-    uint32_t *vectors = (uint32_t *)(riscv_read_csr(RVCSR_MTVEC_OFFSET) & ~3u);
-    uint32_t off = (uint32_t)(uintptr_t)trap_entry - (uint32_t)(uintptr_t)&vectors[11];
-
-    /* encode `jal x0, off` (J-type immediate) */
-    vectors[11] = 0x6fu | (off & 0x000ff000u) | ((off & 0x00000800u) << 9)
-                        | ((off & 0x000007feu) << 20) | ((off & 0x00100000u) << 11);
-    __asm volatile ("fence.i" ::: "memory");
-}
-
 /* Called from _tx_initialize_low_level */
 static void board_init(void)
 {
@@ -180,9 +166,8 @@ void _tx_initialize_low_level(void)
     riscv_set_csr(RVCSR_MSTATUS_OFFSET,
                   RVCSR_MSTATUS_MPP_BITS | RVCSR_MSTATUS_MPIE_BITS);
     
+    riscv_write_csr(RVCSR_MTVEC_OFFSET, (uintptr_t)trap_entry);
     
-    hook_external_irq();
-
     riscv_clear_csr(RVCSR_MIE_OFFSET, RVCSR_MIE_MTIE_BITS | RVCSR_MIE_MSIE_BITS);
     riscv_set_csr(RVCSR_MIE_OFFSET, RVCSR_MIE_MEIE_BITS);
  
